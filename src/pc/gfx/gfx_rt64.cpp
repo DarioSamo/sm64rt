@@ -109,6 +109,32 @@ static inline LARGE_INTEGER gfx_rt64_profile_delta(LARGE_INTEGER start, LARGE_IN
 	return Delta;
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#	define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// Waits until the given number of microseconds have passed since the start marker. Used to space out the
+// interpolated frames evenly: relying on vsync alone only works when the display runs at the target framerate.
+static void gfx_rt64_wait_until(LARGE_INTEGER start, int64_t targetMicroseconds) {
+	static HANDLE waitableTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	int64_t remaining = targetMicroseconds - gfx_rt64_profile_delta(start, gfx_rt64_profile_marker()).QuadPart;
+
+	// Sleep with the high resolution timer for most of the time, leaving a small margin for its imprecision.
+	const int64_t SpinMarginMicroseconds = 1000;
+	if ((waitableTimer != nullptr) && (remaining > SpinMarginMicroseconds)) {
+		LARGE_INTEGER dueTime;
+		dueTime.QuadPart = -(remaining - SpinMarginMicroseconds) * 10; // Relative time in 100 ns units.
+		if (SetWaitableTimerEx(waitableTimer, &dueTime, 0, nullptr, nullptr, nullptr, 0)) {
+			WaitForSingleObject(waitableTimer, INFINITE);
+		}
+	}
+
+	// Yield for the remaining time.
+	while (gfx_rt64_profile_delta(start, gfx_rt64_profile_marker()).QuadPart < targetMicroseconds) {
+		SwitchToThread();
+	}
+}
+
 static void gfx_rt64_rapi_unload_shader(struct ShaderProgram *old_prg) {
 	
 }
@@ -702,7 +728,12 @@ static void gfx_rt64_wapi_init(const char *window_title) {
 }
 
 static void gfx_rt64_wapi_shutdown(void) {
-	RT64.renderThreadRunning = false;
+	{
+		const std::lock_guard<std::mutex> lock(RT64.renderFrameIndexMutex);
+		RT64.renderThreadRunning = false;
+	}
+
+	RT64.renderFrameIndexCondition.notify_all();
 	RT64.renderThread->join();
 	delete RT64.renderThread;
 }
@@ -911,6 +942,15 @@ static void gfx_rt64_rapi_process_mesh(float buf_vbo[], size_t buf_vbo_len, size
 		}
 
 		memcpy(dynMesh.vertexBuffer, vertexBuffer, vertexBufferSize);
+
+		// Hash only the positions (the first 16 bytes of every vertex) to detect actual deformation.
+		XXHash64 positionsHashStream(0);
+		const uint8_t *vertexBytes = (const uint8_t *)(vertexBuffer);
+		for (unsigned int v = 0; v < vertexCount; v++) {
+			positionsHashStream.add(vertexBytes + (size_t)(v) * vertexStride, 16);
+		}
+
+		dynMesh.positionsHash = positionsHashStream.hash();
 		dynMesh.vertexCount = vertexCount;
 		dynMesh.vertexStride = vertexStride;
 		dynMesh.indexCount = indexCount;
@@ -1280,18 +1320,16 @@ static void gfx_rt64_rapi_end_frame(void) {
 	}
 
 	// Submit the current CPU frame as the next frame to draw and start writing on the next CPU frame.
-	bool waitForBarrier = false;
 	{
-		const std::lock_guard<std::mutex> lock(RT64.renderFrameIndexMutex);
+		std::unique_lock<std::mutex> lock(RT64.renderFrameIndexMutex);
 		RT64.GPUFrameIndex = RT64.CPUFrameIndex;
 		RT64.CPUFrameIndex = (RT64.CPUFrameIndex + 1) % MAX_RENDER_FRAMES;
-		waitForBarrier = (RT64.CPUFrameIndex == RT64.BarrierFrameIndex);
-	}
+		RT64.renderFrameIndexCondition.notify_all();
 
-	// Stall the thread until the barrier is lifted if we're trying to write on a frame being used by the GPU.
-	while (waitForBarrier) {
-		const std::lock_guard<std::mutex> lock(RT64.renderFrameIndexMutex);
-		waitForBarrier = (RT64.CPUFrameIndex == RT64.BarrierFrameIndex);
+		// Sleep until the barrier is lifted if we're trying to write on a frame being used by the GPU.
+		RT64.renderFrameIndexCondition.wait(lock, []() {
+			return (RT64.CPUFrameIndex != RT64.BarrierFrameIndex) || !RT64.renderThreadRunning;
+		});
 	}
 
 	// Reset display lists for the next CPU frame.
@@ -1700,7 +1738,15 @@ inline void gfx_rt64_render_thread_draw_display_list(uint32_t uid, GameFrame *cu
 		instDesc.mesh = usedMesh;
 
 		const bool animatedTexture = (curInstance.textures.diffuse != prevInstance.textures.diffuse);
-		instDesc.material.lockMask = animatedTexture ? 1.0f : 0.0f;
+
+		// Meshes whose vertices changed since the previous frame (e.g. the deforming Mario head on the title screen)
+		// have no per-vertex motion vectors, so temporal upscalers must not trust their history.
+		// Only positions are compared: vertex colors change constantly with the game's per-vertex lighting.
+		const bool deformedMesh = (curMesh.positionsHash != prevMesh.positionsHash);
+		// Deformed meshes only get a partial mask: a full mask removes the ghosting but makes them look grainy,
+		// since the upscaler then shows them at its internal resolution without any accumulated detail.
+		const float DeformedMeshLockMask = 0.5f;
+		instDesc.material.lockMask = animatedTexture ? 1.0f : (deformedMesh ? DeformedMeshLockMask : 0.0f);
 
 		// Assign the shader to the instance. Create if necessary.
 		const auto &shader = curInstance.shader;
@@ -2042,7 +2088,13 @@ void gfx_rt64_render_thread() {
 		// Retrieve the frame to draw if there's any and clear the last submitted frame.
 		// Indicate there's a barrier in the previous frame being used and the CPU should not write to it.
 		{
-			const std::lock_guard<std::mutex> lock(RT64.renderFrameIndexMutex);
+			// Sleep until the game submits a new frame instead of spinning. The timeout keeps texture uploads,
+			// view description changes and the inspector responsive while the game isn't submitting frames.
+			std::unique_lock<std::mutex> lock(RT64.renderFrameIndexMutex);
+			RT64.renderFrameIndexCondition.wait_for(lock, std::chrono::milliseconds(50), []() {
+				return (RT64.GPUFrameIndex >= 0) || !RT64.renderThreadRunning;
+			});
+
 			curFrameIndex = RT64.GPUFrameIndex;
 			prevFrameIndex = (curFrameIndex == 0) ? (MAX_RENDER_FRAMES - 1) : (curFrameIndex - 1);
 			RT64.BarrierFrameIndex = prevFrameIndex;
@@ -2060,7 +2112,13 @@ void gfx_rt64_render_thread() {
 			// Draw as many frames as the target framerate indicates.
 			const unsigned int framesPerUpdate = renderTargetFPS / 30;
 			const float weightPerFrame = 1.0f / framesPerUpdate;
+			const LARGE_INTEGER updateStart = gfx_rt64_profile_marker();
 			for (int f = 0; f < framesPerUpdate; f++) {
+				// Space out the interpolated frames evenly over the game update.
+				if (f > 0) {
+					gfx_rt64_wait_until(updateStart, (int64_t)(f * targetDeltaTimeMs * 1000.0));
+				}
+
 				// Print to the inspector the previous time it took to draw a frame.
 				if ((RT64.renderInspector != nullptr) && RT64.renderInspectorActive) {
 					const std::lock_guard<std::mutex> lock(RT64.renderInspectorMutex);
@@ -2132,6 +2190,8 @@ void gfx_rt64_render_thread() {
 				const std::lock_guard<std::mutex> lock(RT64.renderFrameIndexMutex);
 				RT64.BarrierFrameIndex = -1;
 			}
+
+			RT64.renderFrameIndexCondition.notify_all();
 		}
 	}
 }
