@@ -6,6 +6,7 @@
 #include "gfx_rendering_api_config.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -85,6 +86,9 @@ struct GameInstance {
 struct GameMesh {
 	float *vertexBuffer = nullptr;
 	uint64_t vertexBufferHash = 0;
+	// Hash of the vertex positions only. Unlike vertexBufferHash, it doesn't change when only the
+	// vertex colors (lighting) or texture coordinates change, so it detects actual deformation.
+	uint64_t positionsHash = 0;
     uint32_t vertexCount = 0;
 	uint32_t vertexStride = 0;
     uint32_t indexCount = 0;
@@ -217,6 +221,9 @@ struct RT64Context {
 	std::unordered_map<uint64_t, GPUMesh> GPUDynamicRasterMeshes;
 	std::unordered_map<uint32_t, GPUTexture> GPUTextures;
 	std::mutex renderFrameIndexMutex;
+	// Signaled when a new frame is submitted, when the barrier is lifted, and on shutdown,
+	// so both threads can sleep instead of spinning on renderFrameIndexMutex.
+	std::condition_variable renderFrameIndexCondition;
 	std::queue<UploadTexture> textureUploadQueue;
 	std::mutex textureUploadQueueMutex;
 	RT64_VIEW_DESC renderViewDesc;
